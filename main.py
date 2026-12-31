@@ -3,34 +3,16 @@ import re
 import secrets
 import sqlite3
 import time
-from contextlib import contextmanager
 from functools import wraps
 from urllib.parse import quote
 
 from flask import Flask, jsonify, make_response, redirect, render_template_string, request, session
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
-app.config.update(
-    SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=bool(os.environ.get("VERCEL")),
-    PERMANENT_SESSION_LIFETIME=60 * 60 * 24 * 365,  # 1 year; refreshed while the user stays active
-    SESSION_REFRESH_EACH_REQUEST=True,
-)
+app.secret_key = os.environ.get("SECRET_KEY", secrets.token_hex(32))
 
-# Vercel: set DATABASE_URL to the Supabase Transaction Pooler URL.
-# Local development can still use SQLite. Vercel /tmp is temporary only.
-DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
-if os.environ.get("VERCEL") and not DATABASE_URL:
-    raise RuntimeError("DATABASE_URL is required on Vercel. Configure your Supabase PostgreSQL Transaction Pooler URL in Vercel Environment Variables.")
-if os.environ.get("VERCEL") and not os.environ.get("SECRET_KEY"):
-    raise RuntimeError("SECRET_KEY is required on Vercel. Set one stable random secret in Vercel Environment Variables.")
-if DATABASE_URL.startswith("postgresql+psycopg://"):
-    DATABASE_URL = DATABASE_URL.replace("postgresql+psycopg://", "postgresql://", 1)
-USE_POSTGRES = bool(DATABASE_URL)
-DB_PATH = os.environ.get("DB_PATH", "/tmp/kitkat_rewards.db" if os.environ.get("VERCEL") else "kitkat_rewards.db")
-ADMIN_PASS = os.environ.get("ADMIN_PASS", "")
+DB_PATH = os.environ.get("DB_PATH", "kitkat_rewards.db")
+ADMIN_PASS = os.environ.get("ADMIN_PASS", "admin123")
 
 SEED_CONFIG = {
     "APP_NAME": "Kit Kat Rewards",
@@ -49,7 +31,7 @@ SEED_CONFIG = {
             "title": "Join Official Telegram Bot #2",
             "description": "Launch the partner Telegram bot and verify your session.",
             "action_link": "https://t.me",
-            "image_url": "https://i.ibb.co/x88k7PxV/ZRVCSRWPTKDZJQZ.jpg",
+            "image_url": "https://ibb.co/DggJRs03",
             "reward_amount": 10.0,
         },
         {
@@ -57,7 +39,7 @@ SEED_CONFIG = {
             "title": "Complete Reward Bot Mission #3",
             "description": "Open the Telegram rewards bot and follow the bot instructions.",
             "action_link": "https://t.me",
-            "image_url": "https://i.ibb.co/GQHx4FHD/XXFOYOOQALMMLCM.jpg",
+            "image_url": "https://ibb.co/3mRr9kRb",
             "reward_amount": 45.0,
         },
         {
@@ -65,7 +47,7 @@ SEED_CONFIG = {
             "title": "Complete Reward Bot Mission #4",
             "description": "Visit the Telegram task bot and claim your bot check-in.",
             "action_link": "https://t.me",
-            "image_url": "https://i.ibb.co/k2SskSH3/ZLRQPQUGXZCNXQZ.jpg",
+            "image_url": "https://ibb.co/MkCxWC28",
             "reward_amount": 45.0,
         },
         {
@@ -73,7 +55,7 @@ SEED_CONFIG = {
             "title": "Daily Telegram Bot Check-In #5",
             "description": "Open the Telegram alert bot to activate daily reward updates.",
             "action_link": "https://t.me",
-            "image_url": "https://i.ibb.co/twxKskMg/HDSBEUEIHNLTQKJ.jpg",
+            "image_url": "https://ibb.co/vCQqPgxp",
             "reward_amount": 20.0,
         },
     ],
@@ -81,134 +63,95 @@ SEED_CONFIG = {
 
 
 def resolve_image_url(url: str) -> str:
-    """Return a direct image URL where the supplied ImgBB page was verified."""
+    """
+    Note: imgbb page URLs (https://ibb.co/<id>) are HTML pages, not guaranteed
+    direct image binaries. Keep a clean fallback SVG data URI if needed on client.
+    """
     return (url or "").strip()
 
 
-class PostgresAdapter:
-    """Small compatibility adapter for the existing sqlite-style query calls."""
-    def __init__(self, connection):
-        self.connection = connection
-
-    def execute(self, sql, params=()):
-        original = sql
-        ignore_insert = "INSERT OR IGNORE INTO" in sql.upper()
-        sql = re.sub(r"INSERT\s+OR\s+IGNORE\s+INTO", "INSERT INTO", sql, flags=re.I)
-        sql = sql.replace("?", "%s")
-        if ignore_insert:
-            sql = sql.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
-        return self.connection.execute(sql, params or ())
-
-    def executescript(self, script):
-        for statement in script.split(";"):
-            statement = statement.strip()
-            if statement:
-                self.connection.execute(statement)
-
-
-@contextmanager
 def get_db():
-    """Open one short-lived DB connection per request; always commit/close safely."""
-    raw = None
-    try:
-        if USE_POSTGRES:
-            try:
-                import psycopg
-                from psycopg.rows import dict_row
-            except ImportError as exc:
-                raise RuntimeError("DATABASE_URL is set but psycopg is missing. Add psycopg[binary] to requirements.txt.") from exc
-            raw = psycopg.connect(
-                DATABASE_URL,
-                row_factory=dict_row,
-                connect_timeout=10,
-                prepare_threshold=None,
-            )
-            conn = PostgresAdapter(raw)
-        else:
-            parent = os.path.dirname(os.path.abspath(DB_PATH))
-            os.makedirs(parent, exist_ok=True)
-            raw = sqlite3.connect(DB_PATH, timeout=20)
-            raw.row_factory = sqlite3.Row
-            conn = raw
-        yield conn
-        raw.commit()
-    except Exception:
-        if raw is not None:
-            raw.rollback()
-        raise
-    finally:
-        if raw is not None:
-            raw.close()
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def init_db():
-    if USE_POSTGRES:
-        schema = """
-        CREATE TABLE IF NOT EXISTS users (
-            id BIGSERIAL PRIMARY KEY, handle TEXT UNIQUE NOT NULL,
-            balance DOUBLE PRECISION NOT NULL DEFAULT 0.0, created_at BIGINT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS tasks (
-            id BIGINT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
-            action_link TEXT NOT NULL, image_url TEXT NOT NULL,
-            reward_amount DOUBLE PRECISION NOT NULL, active INTEGER NOT NULL DEFAULT 1
-        );
-        CREATE TABLE IF NOT EXISTS user_tasks (
-            user_id BIGINT NOT NULL, task_id BIGINT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending', started_at BIGINT, claimed_at BIGINT,
-            PRIMARY KEY (user_id, task_id)
-        );
-        CREATE TABLE IF NOT EXISTS gift_codes (
-            code TEXT PRIMARY KEY, amount DOUBLE PRECISION NOT NULL,
-            max_uses INTEGER NOT NULL DEFAULT 1, uses INTEGER NOT NULL DEFAULT 0,
-            active INTEGER NOT NULL DEFAULT 1
-        );
-        CREATE TABLE IF NOT EXISTS redeemed_codes (
-            user_id BIGINT NOT NULL, code TEXT NOT NULL, redeemed_at BIGINT NOT NULL,
-            PRIMARY KEY (user_id, code)
-        );
-        CREATE TABLE IF NOT EXISTS ledger (
-            id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, kind TEXT NOT NULL,
-            amount DOUBLE PRECISION NOT NULL, note TEXT NOT NULL, created_at BIGINT NOT NULL
-        );
-        """
-    else:
-        schema = """
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, handle TEXT UNIQUE NOT NULL,
-            balance REAL NOT NULL DEFAULT 0.0, created_at INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS tasks (
-            id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
-            action_link TEXT NOT NULL, image_url TEXT NOT NULL,
-            reward_amount REAL NOT NULL, active INTEGER NOT NULL DEFAULT 1
-        );
-        CREATE TABLE IF NOT EXISTS user_tasks (
-            user_id INTEGER NOT NULL, task_id INTEGER NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending', started_at INTEGER, claimed_at INTEGER,
-            PRIMARY KEY (user_id, task_id)
-        );
-        CREATE TABLE IF NOT EXISTS gift_codes (
-            code TEXT PRIMARY KEY, amount REAL NOT NULL, max_uses INTEGER NOT NULL DEFAULT 1,
-            uses INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1
-        );
-        CREATE TABLE IF NOT EXISTS redeemed_codes (
-            user_id INTEGER NOT NULL, code TEXT NOT NULL, redeemed_at INTEGER NOT NULL,
-            PRIMARY KEY (user_id, code)
-        );
-        CREATE TABLE IF NOT EXISTS ledger (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, kind TEXT NOT NULL,
-            amount REAL NOT NULL, note TEXT NOT NULL, created_at INTEGER NOT NULL
-        );
-        """
     with get_db() as conn:
-        conn.executescript(schema)
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                handle TEXT UNIQUE NOT NULL,
+                balance REAL NOT NULL DEFAULT 0.0,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                action_link TEXT NOT NULL,
+                image_url TEXT NOT NULL,
+                reward_amount REAL NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS user_tasks (
+                user_id INTEGER NOT NULL,
+                task_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending', -- pending | started | claimed
+                started_at INTEGER,
+                claimed_at INTEGER,
+                PRIMARY KEY (user_id, task_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS gift_codes (
+                code TEXT PRIMARY KEY,
+                amount REAL NOT NULL,
+                max_uses INTEGER NOT NULL DEFAULT 1,
+                uses INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS redeemed_codes (
+                user_id INTEGER NOT NULL,
+                code TEXT NOT NULL,
+                redeemed_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, code)
+            );
+
+            CREATE TABLE IF NOT EXISTS ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                amount REAL NOT NULL,
+                note TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            """
+        )
+
         for t in SEED_CONFIG["TASKS"]:
             conn.execute(
-                "INSERT OR IGNORE INTO tasks (id, title, description, action_link, image_url, reward_amount, active) VALUES (?, ?, ?, ?, ?, ?, 1)",
-                (t["id"], t["title"], t["description"], t["action_link"], resolve_image_url(t["image_url"]), float(t["reward_amount"])),
+                """
+                INSERT OR IGNORE INTO tasks (id, title, description, action_link, image_url, reward_amount, active)
+                VALUES (?, ?, ?, ?, ?, ?, 1)
+                """,
+                (
+                    t["id"],
+                    t["title"],
+                    t["description"],
+                    t["action_link"],
+                    resolve_image_url(t["image_url"]),
+                    float(t["reward_amount"]),
+                ),
             )
-        seed_codes = [("KITKAT50", 50.0, 100), ("WELCOME25", 25.0, 500)]
+
+        seed_codes = [
+            ("KITKAT50", 50.0, 100),
+            ("WELCOME25", 25.0, 500),
+        ]
         for code, amt, max_uses in seed_codes:
             conn.execute(
                 "INSERT OR IGNORE INTO gift_codes (code, amount, max_uses, uses, active) VALUES (?, ?, ?, 0, 1)",
@@ -220,9 +163,6 @@ def current_user():
     uid = session.get("user_id")
     if not uid:
         return None
-    # Keep the browser cookie persistent and refresh its expiry on activity.
-    # The user is still logged out immediately when /api/logout clears the session.
-    session.permanent = True
     with get_db() as conn:
         row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
         return dict(row) if row else None
@@ -242,8 +182,6 @@ def require_auth(fn):
 def require_admin(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if not ADMIN_PASS:
-            return jsonify({"ok": False, "error": "Set a strong ADMIN_PASS environment variable first."}), 503
         token = request.headers.get("X-Admin-Pass") or request.args.get("pass") or session.get("is_admin")
         if token is True or token == ADMIN_PASS:
             return fn(*args, **kwargs)
@@ -256,7 +194,7 @@ HTML_TEMPLATE = """<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <title>{{ app_name }} — Mobile Missions</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -677,56 +615,6 @@ HTML_TEMPLATE = """<!doctype html>
     @media (prefers-reduced-motion: reduce) {
       .aurora, .shine::after, .card { animation: none !important; opacity: 1 !important; transform: none !important; }
     }
-
-
-    /* Premium mobile polish */
-    :root { --surface: rgba(19, 22, 37, .94); --surface-strong: rgba(16, 19, 32, .98); --muted: #b9c2dc; }
-    body { background: radial-gradient(ellipse at 12% 0%, rgba(255, 59, 92, .12), transparent 38%), radial-gradient(ellipse at 95% 18%, rgba(255, 176, 32, .10), transparent 35%), #07080d; }
-    .topbar, .hero, .card, .auth-box, .modal { box-shadow: 0 18px 55px rgba(0,0,0,.42), inset 0 1px 0 rgba(255,255,255,.045); }
-    .hero { background: linear-gradient(135deg, rgba(255,59,92,.22), rgba(255,176,32,.12) 48%, rgba(24,28,46,.96)); }
-    .card { border-color: rgba(255,255,255,.13); background: linear-gradient(155deg, rgba(27,31,49,.97), rgba(13,16,27,.98)); }
-    .card::after { content:""; position:absolute; inset:0; pointer-events:none; border-radius:inherit; background:linear-gradient(115deg, transparent 15%, rgba(255,255,255,.055) 48%, transparent 72%); transform:translateX(-120%); animation:cardGleam 7s ease-in-out infinite; }
-    @keyframes cardGleam { 0%,65% { transform:translateX(-120%); } 100% { transform:translateX(120%); } }
-    .media-stage { background: radial-gradient(circle at 50% 45%, #24283b, #090c16 75%); }
-    .media-img { object-fit:contain !important; max-width:100%; max-height:100%; }
-    .btn { box-shadow: 0 7px 22px rgba(255,59,92,.16); }
-    .btn:focus-visible, .input:focus-visible, .dock button:focus-visible { outline:2px solid #ffd573; outline-offset:3px; }
-    .dock { max-width:520px; width:calc(100% - 28px); justify-content:space-around; padding:8px 10px; }
-    .dock button { flex:1 1 auto; white-space:nowrap; }
-    html { scroll-behavior:smooth; overscroll-behavior-y:none; }
-    body { overscroll-behavior-y:none; }
-    @media (max-width: 640px) {
-      .app { width:100%; padding:10px 12px calc(104px + env(safe-area-inset-bottom)); }
-      .topbar { top:6px; padding:10px 12px; border-radius:18px; gap:8px; }
-      .brand { min-width:0; gap:8px; }
-      .brand-badge { width:36px; height:36px; flex:0 0 36px; }
-      .wallet-pill { padding:8px 11px; font-size:.82rem; }
-      .hero { margin-top:12px; padding:18px 16px; border-radius:20px; }
-      .hero h1 { font-size:clamp(1.55rem, 7vw, 2rem); line-height:1.12; }
-      .hero p { font-size:.88rem; line-height:1.5; }
-      .toolbar { grid-template-columns:minmax(0,1fr) auto; gap:8px; }
-      .input { min-width:0; font-size:16px; padding:13px 12px; }
-      .toolbar .btn { padding:12px 13px; }
-      .section-title { margin:20px 2px 12px; gap:8px; align-items:flex-start; }
-      .section-title h2 { font-size:1.02rem !important; }
-      .grid { grid-template-columns:minmax(0,1fr); gap:14px; }
-      .card { border-radius:20px; }
-      .media-stage { aspect-ratio:16/10; min-height:180px; max-height:245px; }
-      .media-img { padding:8px; }
-      .card-body { padding:14px; gap:9px; }
-      .card-title { font-size:1.02rem; line-height:1.25; }
-      .card-desc { font-size:.88rem; line-height:1.5; }
-      .card-actions { gap:8px; }
-      .card-actions .btn { min-height:44px; padding:11px 8px; font-size:.82rem; display:flex; align-items:center; justify-content:center; }
-      .dock { bottom:calc(9px + env(safe-area-inset-bottom)); gap:3px; padding:6px; border-radius:20px; }
-      .dock button { padding:11px 5px; font-size:.72rem; min-width:0; }
-      .auth-box { padding:21px; }
-      .modal-backdrop { padding:12px; }
-      .modal { max-height:84dvh; overflow:auto; padding:18px; }
-    }
-    @media (max-width:360px) { .toolbar { grid-template-columns:1fr; } .toolbar .btn { width:100%; } .dock button { font-size:.67rem; } }
-    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration:.01ms !important; animation-iteration-count:1 !important; scroll-behavior:auto !important; transition-duration:.01ms !important; } }
-
   </style>
 </head>
 <body>
@@ -813,17 +701,14 @@ HTML_TEMPLATE = """<!doctype html>
       </svg>`
     );
 
+    // Block pinch-zoom gestures on mobile browsers
+    document.addEventListener("gesturestart", e => e.preventDefault(), { passive: false });
+    document.addEventListener("touchmove", e => {
+      if (e.touches && e.touches.length > 1) e.preventDefault();
+    }, { passive: false });
+
     let state = { user: null, tasks: [], upi_id: "{{ upi_id }}" };
     let spotlightShown = false;
-
-    function esc(value) {
-      return String(value ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;", "<":"&lt;", ">":"&gt;", "\"":"&quot;", "'":"&#39;"}[ch]));
-    }
-
-    function safeLink(value) {
-      try { const u = new URL(value, location.origin); return (u.protocol === "https:" || u.protocol === "http:") ? u.href : "#"; }
-      catch (_) { return "#"; }
-    }
 
     function toast(msg) {
       const el = document.getElementById("toast");
@@ -835,14 +720,10 @@ HTML_TEMPLATE = """<!doctype html>
 
     async function api(url, opts = {}) {
       const res = await fetch(url, {
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+        headers: { "Content-Type": "application/json" },
         ...opts,
       });
-      let data;
-      try { data = await res.json(); } catch (_) { data = { ok:false, error:`Server returned HTTP ${res.status}` }; }
-      if (!res.ok && data.ok !== false) data = { ok:false, error:`Request failed (${res.status})` };
-      return data;
+      return res.json();
     }
 
     function renderTasks() {
@@ -851,7 +732,7 @@ HTML_TEMPLATE = """<!doctype html>
       document.getElementById("progressBadge").textContent = `${claimedCount}/${state.tasks.length} Claimed`;
 
       grid.innerHTML = state.tasks.map((t, idx) => {
-        const src = esc(t.image_url || FALLBACK_IMG);
+        const src = t.image_url || FALLBACK_IMG;
         const isClaimed = t.status === "claimed";
         const isStarted = t.status === "started";
 
@@ -859,14 +740,14 @@ HTML_TEMPLATE = """<!doctype html>
           <article class="card" style="animation-delay:${idx * 70}ms;">
             <div class="media-stage">
               <img class="media-blur" src="${src}" alt="" onerror="this.src=FALLBACK_IMG" />
-              <img class="media-img" src="${src}" alt="${esc(t.title)}" loading="lazy" decoding="async" onerror="this.onerror=null;this.src=FALLBACK_IMG" />
+              <img class="media-img" src="${src}" alt="${t.title}" loading="lazy" onerror="this.src=FALLBACK_IMG" />
               <span class="reward-chip font-mono">+₹${Number(t.reward_amount).toFixed(2)}</span>
             </div>
             <div class="card-body">
-              <h3 class="card-title font-head">${esc(t.title)}</h3>
-              <p class="card-desc">${esc(t.description)}</p>
+              <h3 class="card-title font-head">${t.title}</h3>
+              <p class="card-desc">${t.description}</p>
               <div class="card-actions">
-                <a class="btn secondary" style="text-align:center;text-decoration:none;" href="${safeLink(t.action_link)}" target="_blank" rel="noopener" onclick="startTask(${t.id})">
+                <a class="btn secondary" style="text-align:center;text-decoration:none;" href="${t.action_link}" target="_blank" rel="noopener" onclick="startTask(${t.id})">
                   ${isStarted || isClaimed ? "Re-open Bot" : "Open Bot"}
                 </a>
                 <button class="btn shine ${isClaimed ? "ok" : ""}" ${isClaimed ? "disabled" : ""} onclick="claimTask(${t.id})">
@@ -951,7 +832,7 @@ HTML_TEMPLATE = """<!doctype html>
       const res = await api("/api/ledger");
       const rows = (res.items || []).map(i =>
         `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.08);">
-          <span>${esc(i.note)}</span>
+          <span>${i.note}</span>
           <span class="font-mono" style="color:#4ade80;">+₹${Number(i.amount).toFixed(2)}</span>
         </div>`
       ).join("") || "<div>No rewards yet.</div>";
@@ -975,12 +856,12 @@ HTML_TEMPLATE = """<!doctype html>
       spotlightShown = true;
       openModal("Spotlight Mission", `
         <img src="${pick.image_url || FALLBACK_IMG}" onerror="this.src=FALLBACK_IMG" style="width:100%;max-height:190px;object-fit:contain;border-radius:14px;background:#0b0e19;margin-bottom:10px;" />
-        <div class="font-head" style="color:#fff;font-weight:700;">${esc(pick.title)}</div>
+        <div class="font-head" style="color:#fff;font-weight:700;">${pick.title}</div>
         <div style="margin-top:4px;color:#ffd573;" class="font-mono">Reward: +₹${Number(pick.reward_amount).toFixed(2)}</div>
       `);
     }, 120000);
 
-    bootstrap().catch(err => { console.error("Bootstrap failed:", err); toast("Could not load the app. Check database settings and try again."); });
+    bootstrap();
   </script>
 </body>
 </html>
@@ -1013,7 +894,6 @@ def api_auth():
         conn.execute("INSERT OR IGNORE INTO users (handle, balance, created_at) VALUES (?, 0.0, ?)", (handle, now))
         row = conn.execute("SELECT * FROM users WHERE handle = ?", (handle,)).fetchone()
         session["user_id"] = row["id"]
-        session.permanent = True
         return jsonify({"ok": True, "user": dict(row)})
 
 
@@ -1069,9 +949,8 @@ def api_claim_task(user, task_id: int):
         if not task:
             return jsonify({"ok": False, "error": "Mission not found."}), 404
 
-        lock_suffix = " FOR UPDATE" if USE_POSTGRES else ""
         ut = conn.execute(
-            "SELECT status, started_at FROM user_tasks WHERE user_id = ? AND task_id = ?" + lock_suffix,
+            "SELECT status, started_at FROM user_tasks WHERE user_id = ? AND task_id = ?",
             (user["id"], task_id),
         ).fetchone()
         if ut and ut["status"] == "claimed":
@@ -1102,8 +981,7 @@ def api_redeem(user):
     now = int(time.time())
 
     with get_db() as conn:
-        lock_suffix = " FOR UPDATE" if USE_POSTGRES else ""
-        gc = conn.execute("SELECT * FROM gift_codes WHERE code = ? AND active = 1" + lock_suffix, (code,)).fetchone()
+        gc = conn.execute("SELECT * FROM gift_codes WHERE code = ? AND active = 1", (code,)).fetchone()
         if not gc:
             return jsonify({"ok": False, "error": "Invalid gift code."}), 404
         if gc["uses"] >= gc["max_uses"]:
@@ -1150,16 +1028,10 @@ def admin_create_code():
         return jsonify({"ok": False, "error": "Provide valid code & amount."}), 400
 
     with get_db() as conn:
-        if USE_POSTGRES:
-            conn.execute(
-                "INSERT INTO gift_codes (code, amount, max_uses, uses, active) VALUES (?, ?, ?, 0, 1) ON CONFLICT (code) DO UPDATE SET amount = EXCLUDED.amount, max_uses = EXCLUDED.max_uses, uses = 0, active = 1",
-                (code, amount, max_uses),
-            )
-        else:
-            conn.execute(
-                "INSERT OR REPLACE INTO gift_codes (code, amount, max_uses, uses, active) VALUES (?, ?, ?, 0, 1)",
-                (code, amount, max_uses),
-            )
+        conn.execute(
+            "INSERT OR REPLACE INTO gift_codes (code, amount, max_uses, uses, active) VALUES (?, ?, ?, 0, 1)",
+            (code, amount, max_uses),
+        )
     return jsonify({"ok": True, "code": code, "amount": amount})
 
 
