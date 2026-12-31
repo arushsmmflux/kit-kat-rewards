@@ -5,7 +5,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from functools import wraps
-from urllib.parse import unquote
+from urllib.parse import quote
 
 from flask import Flask, jsonify, make_response, redirect, render_template_string, request, session
 
@@ -15,7 +15,8 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=bool(os.environ.get("VERCEL")),
-    PERMANENT_SESSION_LIFETIME=60 * 60 * 24 * 30,
+    PERMANENT_SESSION_LIFETIME=60 * 60 * 24 * 365,  # 1 year; refreshed while the user stays active
+    SESSION_REFRESH_EACH_REQUEST=True,
 )
 
 # Vercel: set DATABASE_URL to the Supabase Transaction Pooler URL.
@@ -30,59 +31,6 @@ if DATABASE_URL.startswith("postgresql+psycopg://"):
 USE_POSTGRES = bool(DATABASE_URL)
 DB_PATH = os.environ.get("DB_PATH", "/tmp/kitkat_rewards.db" if os.environ.get("VERCEL") else "kitkat_rewards.db")
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "")
-_DB_INITIALIZED = False
-
-
-def parse_database_url(raw_url: str) -> dict:
-    """Parse a PostgreSQL URI without letting reserved password characters
-    (notably @ and #) corrupt the hostname. The password is never logged.
-    """
-    value = (raw_url or "").strip()
-    if value.startswith("postgresql+psycopg://"):
-        value = value[len("postgresql+psycopg://"):]
-    elif value.startswith("postgresql://"):
-        value = value[len("postgresql://"):]
-    else:
-        raise ValueError("DATABASE_URL must start with postgresql://")
-
-    if "/" not in value:
-        raise ValueError("DATABASE_URL is missing the database name")
-    authority, database_and_query = value.split("/", 1)
-    if "@" not in authority:
-        raise ValueError("DATABASE_URL is missing @ before the database host")
-
-    # rsplit is intentional: it also tolerates an unescaped @ inside the password.
-    userinfo, hostport = authority.rsplit("@", 1)
-    if ":" not in userinfo:
-        raise ValueError("DATABASE_URL is missing the password separator")
-    username_raw, password_raw = userinfo.split(":", 1)
-    username = unquote(username_raw)
-    password = unquote(password_raw)
-
-    if not hostport:
-        raise ValueError("DATABASE_URL is missing the database host")
-    if hostport.startswith("[") and "]" in hostport:
-        host, remainder = hostport[1:].split("]", 1)
-        port = int(remainder[1:]) if remainder.startswith(":") else 5432
-    elif ":" in hostport:
-        host, port_text = hostport.rsplit(":", 1)
-        port = int(port_text)
-    else:
-        host, port = hostport, 5432
-
-    database = unquote(database_and_query.split("?", 1)[0])
-    if not all((username, password, host, database)):
-        raise ValueError("DATABASE_URL is missing a required connection field")
-    return {
-        "user": username,
-        "password": password,
-        "host": host,
-        "port": port,
-        "dbname": database,
-        "sslmode": "require",
-        "connect_timeout": 10,
-        "prepare_threshold": None,
-    }
 
 SEED_CONFIG = {
     "APP_NAME": "Kit Kat Rewards",
@@ -169,10 +117,11 @@ def get_db():
                 from psycopg.rows import dict_row
             except ImportError as exc:
                 raise RuntimeError("DATABASE_URL is set but psycopg is missing. Add psycopg[binary] to requirements.txt.") from exc
-            connection_args = parse_database_url(DATABASE_URL)
             raw = psycopg.connect(
-                **connection_args,
+                DATABASE_URL,
                 row_factory=dict_row,
+                connect_timeout=10,
+                prepare_threshold=None,
             )
             conn = PostgresAdapter(raw)
         else:
@@ -271,6 +220,9 @@ def current_user():
     uid = session.get("user_id")
     if not uid:
         return None
+    # Keep the browser cookie persistent and refresh its expiry on activity.
+    # The user is still logged out immediately when /api/logout clears the session.
+    session.permanent = True
     with get_db() as conn:
         row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
         return dict(row) if row else None
@@ -1061,6 +1013,7 @@ def api_auth():
         conn.execute("INSERT OR IGNORE INTO users (handle, balance, created_at) VALUES (?, 0.0, ?)", (handle, now))
         row = conn.execute("SELECT * FROM users WHERE handle = ?", (handle,)).fetchone()
         session["user_id"] = row["id"]
+        session.permanent = True
         return jsonify({"ok": True, "user": dict(row)})
 
 
@@ -1210,21 +1163,7 @@ def admin_create_code():
     return jsonify({"ok": True, "code": code, "amount": amount})
 
 
-@app.before_request
-def ensure_database_ready():
-    """Initialize schema on first invocation, not while Vercel imports main.py."""
-    global _DB_INITIALIZED
-    if not _DB_INITIALIZED:
-        try:
-            init_db()
-            _DB_INITIALIZED = True
-        except Exception:
-            app.logger.exception("Database initialization failed")
-            return jsonify({
-                "ok": False,
-                "error": "Database connection/setup failed. Check DATABASE_URL and Supabase connectivity in Vercel.",
-            }), 503
-
+init_db()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
