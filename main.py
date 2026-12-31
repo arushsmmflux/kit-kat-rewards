@@ -201,10 +201,9 @@ CONFIG = {
 # ==============================================================================
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "kitkat-rewards-secret-key-2026")
-db_path = os.environ.get("DATABASE_URL", "sqlite:///kitkat_rewards.db")
-if db_path.startswith("postgres://"):
-    db_path = db_path.replace("postgres://", "postgresql://", 1)
-app.config["SQLALCHEMY_DATABASE_URI"] = db_path
+# Use local SQLite only. No external DATABASE_URL / PostgreSQL connection.
+# Vercel's /tmp directory is writable but ephemeral; data may reset between instances/deployments.
+app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:////tmp/kitkat_rewards.db"
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
 db = SQLAlchemy(app)
